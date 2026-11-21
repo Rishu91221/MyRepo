@@ -30,8 +30,13 @@ FROM node:22-slim
 
 ENV NODE_ENV=production
 
+# Set JAVA_HOME and update PATH so Node.js can find the Java JDK
+ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+ENV PATH=$JAVA_HOME/bin:$PATH
+
+# Changed from JRE to JDK (Node tools building APKs require javac)
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        openjdk-17-jre-headless \
+        openjdk-17-jdk-headless \
         wget \
         tini \
         gosu \
