@@ -1,5 +1,5 @@
 import { socketService } from './socket.js';
-import { dbHelpers, getDb, getSqliteDb } from '../db/index.js';
+import { dbHelpers, getDb } from '../db/index.js';
 import { clients } from '../db/schema.js';
 import { eq } from 'drizzle-orm';
 import { getConfig } from '../config/index.js';
@@ -43,32 +43,32 @@ class TaskManager {
 }
 
 export const taskManager = new TaskManager();
-taskManager.register('cleanup', 3600000, () => {
+taskManager.register('cleanup', 3600000, async () => {
   try {
-    const deleted = socketService.cleanupStaleClients();
+    const deleted = await socketService.cleanupStaleClients();
     if (deleted > 0) log.info(`Cleaned ${deleted} stale clients`);
   } catch (err: unknown) { log.error(`cleanup stale: ${err instanceof Error ? err.message : String(err)}`); }
   try {
-    const sessions = dbHelpers.cleanExpiredSessions();
+    const sessions = await dbHelpers.cleanExpiredSessions();
     if (sessions > 0) log.info(`Cleaned ${sessions} expired sessions`);
   } catch (err: unknown) { log.error(`cleanup sessions: ${err instanceof Error ? err.message : String(err)}`); }
   try {
-    dbHelpers.cleanLoginAttempts(getConfig().security.loginLockout);
+    await dbHelpers.cleanLoginAttempts(getConfig().security.loginLockout);
   } catch (err: unknown) { log.error(`cleanup attempts: ${err instanceof Error ? err.message : String(err)}`); }
   try {
-    const cmds = dbHelpers.cleanOldCommands();
+    const cmds = await dbHelpers.cleanOldCommands();
     if (cmds > 0) log.info(`Cleaned ${cmds} old commands`);
   } catch (err: unknown) { log.error(`cleanup commands: ${err instanceof Error ? err.message : String(err)}`); }
 }, false);
 
-taskManager.register('heartbeat', 30000, () => {
+taskManager.register('heartbeat', 30000, async () => {
   try {
     const d = getDb();
-    const onlineInDb = d.select({ id: clients.id }).from(clients).where(eq(clients.online, true)).all();
+    const onlineInDb = await d.select({ id: clients.id }).from(clients).where(eq(clients.online, true));
     const nowIso = new Date().toISOString();
     for (const client of onlineInDb) {
       if (!socketService.isClientConnected(client.id)) {
-        d.update(clients).set({ online: false, lastSeen: nowIso }).where(eq(clients.id, client.id)).run();
+        await d.update(clients).set({ online: false, lastSeen: nowIso }).where(eq(clients.id, client.id));
       }
     }
   } catch (err: unknown) {
@@ -79,11 +79,3 @@ taskManager.register('heartbeat', 30000, () => {
 taskManager.register('transferCleanup', 300000, () => {
   socketService.cleanupStaleTransfers();
 }, false);
-
-taskManager.register('dbMaintenance', 3600000, () => {
-  try {
-    const d = getSqliteDb();
-    d.pragma('optimize');
-    log.info('DB maintenance done');
-  } catch (err: unknown) { log.error(`DB maintenance: ${err instanceof Error ? err.message : String(err)}`); }
-});
