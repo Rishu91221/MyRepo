@@ -1,6 +1,5 @@
 import crypto from 'crypto';
-import { drizzle } from 'drizzle-orm/neon-http';
-import { neon } from '@neondatabase/serverless';
+import { drizzle } from 'drizzle-orm/d1';
 import { eq, and, desc, sql, count, lt, gt, inArray, or, ne } from 'drizzle-orm';
 import { S3Client, PutObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -18,21 +17,18 @@ let dbInstance: DB | null = null;
 let logPruneCounter = 0;
 let deviceSecretsCache: Map<string, string> | null = null;
 
-// R2 Client
+// R2 client
 let r2Client: S3Client | null = null;
 
 function getR2Client(): S3Client {
   if (!r2Client) {
-    const accountId = process.env.R2_ACCOUNT_ID;
-    const accessKeyId = process.env.R2_ACCESS_KEY_ID;
-    const secretAccessKey = process.env.R2_SECRET_ACCESS_KEY;
-    if (!accountId || !accessKeyId || !secretAccessKey) {
-      throw new Error('R2 credentials not configured');
-    }
     r2Client = new S3Client({
       region: 'auto',
-      endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
-      credentials: { accessKeyId, secretAccessKey },
+      endpoint: `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+      credentials: {
+        accessKeyId: process.env.R2_ACCESS_KEY_ID!,
+        secretAccessKey: process.env.R2_SECRET_ACCESS_KEY!,
+      },
     });
   }
   return r2Client;
@@ -44,21 +40,31 @@ export function getDb(): DB {
 }
 
 export function initDb(): DB {
-  const databaseUrl = process.env.DATABASE_URL;
-  if (!databaseUrl) throw new Error('DATABASE_URL is not set');
-  const sql = neon(databaseUrl);
-  dbInstance = drizzle(sql, { schema });
+  // D1 HTTP driver: obtains binding via Cloudflare API
+  // Note: running D1 on Render requires a Proxy Worker in production,
+  // or use d1-http directly with @neondatabase-like approach.
+  // Simplest approach: expose D1 via a Worker and call with fetch.
+  // Here we assume a D1-compatible object has been injected, or use a Proxy Worker.
+  // For type compatibility, dbInstance is initialized externally or via Proxy.
+  if (!dbInstance) {
+    // Placeholder: in actual deployment, call dbInstance = drizzle(d1Binding, { schema })
+    // d1Binding comes from Proxy Worker's fetch wrapper
+    throw new Error('D1 binding not injected. Use a Proxy Worker or inject the D1 adapter before calling initDb.');
+  }
   return dbInstance;
+}
+
+export function setD1Binding(binding: D1Database): void {
+  dbInstance = drizzle(binding, { schema });
 }
 
 export function closeDb(): void {
   dbInstance = null;
 }
 
-// R2 Upload / Download Helpers
+// R2 helpers
 export async function uploadToR2(key: string, body: Buffer, contentType: string): Promise<void> {
-  const client = getR2Client();
-  await client.send(new PutObjectCommand({
+  await getR2Client().send(new PutObjectCommand({
     Bucket: process.env.R2_BUCKET_NAME!,
     Key: key,
     Body: body,
@@ -67,24 +73,20 @@ export async function uploadToR2(key: string, body: Buffer, contentType: string)
 }
 
 export async function getR2SignedUrl(key: string, expiresIn = 3600): Promise<string> {
-  const client = getR2Client();
-  const command = new GetObjectCommand({
+  return getSignedUrl(getR2Client(), new GetObjectCommand({
     Bucket: process.env.R2_BUCKET_NAME!,
     Key: key,
-  });
-  return getSignedUrl(client, command, { expiresIn });
+  }), { expiresIn });
 }
 
 export async function deleteFromR2(key: string): Promise<void> {
-  const client = getR2Client();
-  await client.send(new DeleteObjectCommand({
+  await getR2Client().send(new DeleteObjectCommand({
     Bucket: process.env.R2_BUCKET_NAME!,
     Key: key,
   }));
 }
 
 export const dbHelpers = {
-  // All database operations must be async
   async getOrCreateClientData(clientId: string, dataType: string): Promise<string> {
     const d = getDb();
     const row = await d.select({ data: clientData.data })
@@ -92,8 +94,7 @@ export const dbHelpers = {
       .where(and(eq(clientData.clientId, clientId), eq(clientData.dataType, dataType)))
       .get();
     if (row) return row.data ?? '[]';
-    await d.insert(clientData).values({ clientId, dataType, data: '[]' })
-      .onConflictDoNothing().run();
+    await d.insert(clientData).values({ clientId, dataType, data: '[]' }).onConflictDoNothing().run();
     const retry = await d.select({ data: clientData.data })
       .from(clientData)
       .where(and(eq(clientData.clientId, clientId), eq(clientData.dataType, dataType)))
@@ -105,11 +106,10 @@ export const dbHelpers = {
     await getDb().insert(clientData).values({ clientId, dataType, data })
       .onConflictDoUpdate({
         target: [clientData.clientId, clientData.dataType],
-        set: { data, updatedAt: new Date() },
+        set: { data, updatedAt: new Date().toISOString() },
       }).run();
   },
 
-  // addClientFile now uploads to R2 first, then stores the Key
   async addClientFile(clientId: string, fileType: string, originalName: string, mimeType: string, data: Buffer, fileSize: number): Promise<void> {
     const r2Key = `clients/${clientId}/${fileType}/${Date.now()}-${originalName}`;
     await uploadToR2(r2Key, data, mimeType || 'application/octet-stream');
@@ -119,10 +119,9 @@ export const dbHelpers = {
   },
 
   async getClientFiles(clientId: string, fileType: string): Promise<Array<{
-    id: number; originalName: string; mimeType: string | null; fileSize: number | null; createdAt: Date | null; fileType: string; r2Key: string;
+    id: number; originalName: string; mimeType: string | null; fileSize: number | null; createdAt: string | null; fileType: string; r2Key: string;
   }>> {
-    const d = getDb();
-    return d.select({
+    return getDb().select({
       id: clientFiles.id,
       originalName: clientFiles.originalName,
       mimeType: clientFiles.mimeType,
@@ -144,11 +143,7 @@ export const dbHelpers = {
     if (logPruneCounter >= 100) {
       logPruneCounter = 0;
       const cutoffRow = await d.select({ createdAt: logs.createdAt })
-        .from(logs)
-        .orderBy(desc(logs.createdAt))
-        .limit(1)
-        .offset(9999)
-        .all();
+        .from(logs).orderBy(desc(logs.createdAt)).limit(1).offset(9999).all();
       if (cutoffRow.length > 0 && cutoffRow[0].createdAt) {
         await d.delete(logs).where(lt(logs.createdAt, cutoffRow[0].createdAt)).run();
       }
@@ -156,18 +151,15 @@ export const dbHelpers = {
   },
 
   async cleanExpiredSessions(): Promise<number> {
-    const d = getDb();
-    const result = await d.delete(session).where(lt(session.expiresAt, new Date())).run();
-    return result.rowCount ?? 0;
+    const result = await getDb().delete(session).where(lt(session.expiresAt, new Date())).run();
+    return (result as any)?.meta?.changes ?? 0;
   },
 
   async checkLoginAttempts(ip: string, maxAttempts: number, windowMs: number, identifier?: string): Promise<boolean> {
-    const d = getDb();
-    const cutoff = new Date(Date.now() - windowMs);
-    const id = identifier || ip;
-    const result = await d.select({ count: count() })
+    const cutoff = new Date(Date.now() - windowMs).toISOString();
+    const result = await getDb().select({ count: count() })
       .from(loginAttempts)
-      .where(and(eq(loginAttempts.identifier, id), gt(loginAttempts.attemptedAt, cutoff)))
+      .where(and(eq(loginAttempts.identifier, identifier || ip), gt(loginAttempts.attemptedAt, cutoff)))
       .get();
     return (result?.count ?? 0) >= maxAttempts;
   },
@@ -177,9 +169,9 @@ export const dbHelpers = {
   },
 
   async cleanLoginAttempts(olderThanMs: number): Promise<number> {
-    const d = getDb();
-    const result = await d.delete(loginAttempts).where(lt(loginAttempts.attemptedAt, new Date(Date.now() - olderThanMs))).run();
-    return result.rowCount ?? 0;
+    const cutoff = new Date(Date.now() - olderThanMs).toISOString();
+    const result = await getDb().delete(loginAttempts).where(lt(loginAttempts.attemptedAt, cutoff)).run();
+    return (result as any)?.meta?.changes ?? 0;
   },
 
   async getOrCreateJwtSecret(): Promise<string> {
@@ -199,9 +191,8 @@ export const dbHelpers = {
   },
 
   async getUserByUsernameOrEmail(identifier: string): Promise<typeof schema.user.$inferSelect | undefined> {
-    const d = getDb();
     const lowerIdent = identifier.toLowerCase();
-    return d.select().from(user).where(
+    return getDb().select().from(user).where(
       or(eq(sql`LOWER(${user.username})`, lowerIdent), eq(sql`LOWER(${user.email})`, lowerIdent))
     ).get();
   },
@@ -216,23 +207,22 @@ export const dbHelpers = {
 
   async updateUser(id: string, data: { username?: string; email?: string; role?: 'admin' | 'user'; permissions?: string; isDefault?: number; lastLogin?: Date }): Promise<boolean> {
     const result = await getDb().update(user).set({ ...data, updatedAt: new Date() } as any).where(eq(user.id, id)).run();
-    return (result.rowCount ?? 0) > 0;
+    return ((result as any)?.meta?.changes ?? 0) > 0;
   },
 
   async updateUserPassword(userId: string, passwordHash: string): Promise<boolean> {
     const result = await getDb().update(account).set({ password: passwordHash, updatedAt: new Date() })
       .where(and(eq(account.userId, userId), eq(account.providerId, 'credential'))).run();
-    return (result.rowCount ?? 0) > 0;
+    return ((result as any)?.meta?.changes ?? 0) > 0;
   },
 
+  // D1 does not support BEGIN TRANSACTION, change to sequential execution[citation:7]
   async deleteUser(id: string): Promise<string[]> {
     const d = getDb();
     const affectedDevices = await d.select({ id: clients.id }).from(clients).where(eq(clients.ownerId, id)).all();
-    await d.transaction(async (tx) => {
-      await tx.update(clients).set({ ownerId: null }).where(eq(clients.ownerId, id)).run();
-      await tx.delete(buildRecords).where(eq(buildRecords.userId, id)).run();
-      await tx.delete(user).where(eq(user.id, id)).run();
-    });
+    await d.update(clients).set({ ownerId: null }).where(eq(clients.ownerId, id)).run();
+    await d.delete(buildRecords).where(eq(buildRecords.userId, id)).run();
+    await d.delete(user).where(eq(user.id, id)).run();
     deviceSecretsCache = null;
     return affectedDevices.map(d => d.id);
   },
@@ -251,15 +241,15 @@ export const dbHelpers = {
   async getUserSessions(userId: string): Promise<Array<typeof schema.session.$inferSelect>> {
     return getDb().select().from(session)
       .where(and(eq(session.userId, userId), gt(session.expiresAt, new Date())))
-      .orderBy(desc(session.createdAt))
-      .all();
+      .orderBy(desc(session.createdAt)).all();
   },
 
   async getSessionByToken(token: string): Promise<typeof schema.session.$inferSelect | null> {
     const d = getDb();
     const row = await d.select().from(session).where(eq(session.token, token)).get();
     if (!row) return null;
-    if (row.expiresAt < new Date()) {
+    const expiresAt = row.expiresAt instanceof Date ? row.expiresAt : new Date(row.expiresAt as any);
+    if (expiresAt < new Date()) {
       await d.delete(session).where(eq(session.id, row.id)).run();
       return null;
     }
@@ -268,13 +258,13 @@ export const dbHelpers = {
 
   async deleteSessionById(sessionId: string): Promise<boolean> {
     const result = await getDb().delete(session).where(eq(session.id, sessionId)).run();
-    return (result.rowCount ?? 0) > 0;
+    return ((result as any)?.meta?.changes ?? 0) > 0;
   },
 
   async deleteOtherSessions(userId: string, keepToken: string): Promise<number> {
     const result = await getDb().delete(session)
       .where(and(eq(session.userId, userId), ne(session.token, keepToken))).run();
-    return result.rowCount ?? 0;
+    return (result as any)?.meta?.changes ?? 0;
   },
 
   async createCommand(id: string, clientId: string, cmdType: string, params: string): Promise<void> {
@@ -283,9 +273,9 @@ export const dbHelpers = {
 
   async updateCommandStatus(id: string, status: 'delivered' | 'responded' | 'failed', summary?: string): Promise<void> {
     const updates: Record<string, unknown> = { status };
-    if (status === 'delivered') updates.deliveredAt = new Date();
+    if (status === 'delivered') updates.deliveredAt = new Date().toISOString();
     if (status === 'responded') {
-      updates.respondedAt = new Date();
+      updates.respondedAt = new Date().toISOString();
       if (summary) updates.responseSummary = summary;
     }
     await getDb().update(commands).set(updates).where(eq(commands.id, id)).run();
@@ -295,9 +285,7 @@ export const dbHelpers = {
     return getDb().select({ id: commands.id, status: commands.status })
       .from(commands)
       .where(and(eq(commands.clientId, clientId), eq(commands.cmdType, cmdType), inArray(commands.status, ['sent', 'delivered'])))
-      .orderBy(desc(commands.sentAt))
-      .limit(1)
-      .get();
+      .orderBy(desc(commands.sentAt)).limit(1).get();
   },
 
   async markAllPendingCommandsResponded(clientId: string, cmdType: string, summary?: string): Promise<string[]> {
@@ -308,30 +296,33 @@ export const dbHelpers = {
       .all();
     if (pending.length === 0) return [];
     const ids = pending.map(p => p.id);
-    await d.update(commands).set({ status: 'responded', respondedAt: new Date(), responseSummary: summary ?? null })
+    const nowIso = new Date().toISOString();
+    await d.update(commands).set({ status: 'responded', respondedAt: nowIso, responseSummary: summary ?? null })
       .where(and(eq(commands.clientId, clientId), eq(commands.cmdType, cmdType), inArray(commands.id, ids))).run();
     return ids;
   },
 
   async markCommandResponded(commandId: string, summary?: string): Promise<boolean> {
-    const result = await getDb().update(commands).set({ status: 'responded', respondedAt: new Date(), responseSummary: summary ?? null })
-      .where(eq(commands.id, commandId)).run();
-    return (result.rowCount ?? 0) > 0;
+    const result = await getDb().update(commands).set({
+      status: 'responded', respondedAt: new Date().toISOString(), responseSummary: summary ?? null,
+    }).where(eq(commands.id, commandId)).run();
+    return ((result as any)?.meta?.changes ?? 0) > 0;
   },
 
   async cleanOldCommands(maxAgeMs: number = 24 * 60 * 60 * 1000): Promise<number> {
-    const result = await getDb().delete(commands).where(lt(commands.sentAt, new Date(Date.now() - maxAgeMs))).run();
-    return result.rowCount ?? 0;
+    const cutoff = new Date(Date.now() - maxAgeMs).toISOString();
+    const result = await getDb().delete(commands).where(lt(commands.sentAt, cutoff)).run();
+    return (result as any)?.meta?.changes ?? 0;
   },
 
   async assignDevice(clientId: string, ownerId: string): Promise<boolean> {
     const result = await getDb().update(clients).set({ ownerId }).where(eq(clients.id, clientId)).run();
-    return (result.rowCount ?? 0) > 0;
+    return ((result as any)?.meta?.changes ?? 0) > 0;
   },
 
   async unassignDevice(clientId: string): Promise<boolean> {
     const result = await getDb().update(clients).set({ ownerId: null }).where(eq(clients.id, clientId)).run();
-    return (result.rowCount ?? 0) > 0;
+    return ((result as any)?.meta?.changes ?? 0) > 0;
   },
 
   async getDeviceOwnerId(clientId: string): Promise<string | null> {
