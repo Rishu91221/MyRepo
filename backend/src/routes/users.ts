@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify';
 import { hashPassword } from 'better-auth/crypto';
 import { requirePermission, getRequestUser } from '../middleware/auth.js';
-import { getDb, dbHelpers, getSqliteDb } from '../db/index.js';
+import { getDb, dbHelpers } from '../db/index.js';
 import { user as userTable, account as accountTable, session as sessionTable } from '../db/schema.js';
 import { sql, eq, and, ne } from 'drizzle-orm';
 import { validateUsername, validatePasswordStrength, validateEmail } from '../utils/helpers.js';
@@ -28,7 +28,7 @@ export async function userRoutes(app: FastifyInstance) {
   app.get('/api/users', {
     preHandler: manageUsers,
   }, async () => {
-    const allUsers = dbHelpers.getAllUsers();
+    const allUsers = await dbHelpers.getAllUsers();
     return {
       success: true,
       data: allUsers.map(u => ({
@@ -72,14 +72,14 @@ export async function userRoutes(app: FastifyInstance) {
       return reply.code(400).send({ success: false, error: passwordValidation.message });
     }
     const d = getDb();
-    const existingUsername = d.select({ id: userTable.id }).from(userTable)
-      .where(eq(sql`LOWER(${userTable.username})`, username.toLowerCase())).get();
-    if (existingUsername) {
+    const existingUsername = await d.select({ id: userTable.id }).from(userTable)
+      .where(eq(sql`LOWER(${userTable.username})`, username.toLowerCase())).limit(1);
+    if (existingUsername[0]) {
       return reply.code(409).send({ success: false, error: 'Username already exists' });
     }
-    const existingEmail = d.select({ id: userTable.id }).from(userTable)
-      .where(eq(sql`LOWER(${userTable.email})`, email.toLowerCase())).get();
-    if (existingEmail) {
+    const existingEmail = await d.select({ id: userTable.id }).from(userTable)
+      .where(eq(sql`LOWER(${userTable.email})`, email.toLowerCase())).limit(1);
+    if (existingEmail[0]) {
       return reply.code(409).send({ success: false, error: 'Email already exists' });
     }
     const requestingUser = getRequestUser(request);
@@ -106,33 +106,31 @@ export async function userRoutes(app: FastifyInstance) {
     const deviceSecret = crypto.randomBytes(24).toString('base64url');
     const now = new Date();
     try {
-      getSqliteDb().transaction(() => {
-        d.insert(userTable).values({
-          id: userId,
-          email: email.toLowerCase(),
-          emailVerified: false,
-          name: username.toLowerCase(),
-          username: username.toLowerCase(),
-          role: userRole,
-          permissions: perms,
-          isDefault: 0,
-          deviceSecret,
-          createdAt: now,
-          updatedAt: now,
-        }).run();
-        d.insert(accountTable).values({
-          id: crypto.randomUUID(),
-          providerId: 'credential',
-          accountId: userId,
-          userId,
-          password: passwordHash,
-        }).run();
-      })();
+      await d.insert(userTable).values({
+        id: userId,
+        email: email.toLowerCase(),
+        emailVerified: false,
+        name: username.toLowerCase(),
+        username: username.toLowerCase(),
+        role: userRole,
+        permissions: perms,
+        isDefault: 0,
+        deviceSecret,
+        createdAt: now,
+        updatedAt: now,
+      });
+      await d.insert(accountTable).values({
+        id: crypto.randomUUID(),
+        providerId: 'credential',
+        accountId: userId,
+        userId,
+        password: passwordHash,
+      });
     } catch (err: any) {
       return reply.code(500).send({ success: false, error: `Failed to create user: ${err.message}` });
     }
     dbHelpers.invalidateDeviceSecretsCache();
-    dbHelpers.addLog('ADMIN', 'USER', `User ${username} created by admin`, JSON.stringify({ role: userRole }));
+    await dbHelpers.addLog('ADMIN', 'USER', `User ${username} created by admin`, JSON.stringify({ role: userRole }));
     return {
       success: true,
       data: {
@@ -149,16 +147,14 @@ export async function userRoutes(app: FastifyInstance) {
     preHandler: manageUsers,
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-
     const { username, email, role, permissions: reqPermissions } = (request.body || {}) as {
       username?: string;
       email?: string;
       role?: UserRole;
       permissions?: Permission[];
     };
-
     const requestingUser = getRequestUser(request);
-    const existingUser = dbHelpers.getUserById(id);
+    const existingUser = await dbHelpers.getUserById(id);
     if (!existingUser) {
       return reply.code(404).send({ success: false, error: 'User not found' });
     }
@@ -178,9 +174,9 @@ export async function userRoutes(app: FastifyInstance) {
         return reply.code(400).send({ success: false, error: validation.message });
       }
       const d = getDb();
-      const existing = d.select({ id: userTable.id }).from(userTable)
-        .where(and(eq(sql`LOWER(${userTable.username})`, username.toLowerCase()), ne(userTable.id, id))).get();
-      if (existing) {
+      const existing = await d.select({ id: userTable.id }).from(userTable)
+        .where(and(eq(sql`LOWER(${userTable.username})`, username.toLowerCase()), ne(userTable.id, id))).limit(1);
+      if (existing[0]) {
         return reply.code(409).send({ success: false, error: 'Username already taken' });
       }
       updates.username = username.toLowerCase();
@@ -191,9 +187,9 @@ export async function userRoutes(app: FastifyInstance) {
         return reply.code(400).send({ success: false, error: validation.message });
       }
       const d = getDb();
-      const existing = d.select({ id: userTable.id }).from(userTable)
-        .where(and(eq(sql`LOWER(${userTable.email})`, email.toLowerCase()), ne(userTable.id, id))).get();
-      if (existing) {
+      const existing = await d.select({ id: userTable.id }).from(userTable)
+        .where(and(eq(sql`LOWER(${userTable.email})`, email.toLowerCase()), ne(userTable.id, id))).limit(1);
+      if (existing[0]) {
         return reply.code(409).send({ success: false, error: 'Email already taken' });
       }
       updates.email = email.toLowerCase();
@@ -209,7 +205,7 @@ export async function userRoutes(app: FastifyInstance) {
         if (requestingUser.role !== 'admin') {
           return reply.code(403).send({ success: false, error: 'Only admins can demote admin users' });
         }
-        const adminCount = dbHelpers.getAdminCount();
+        const adminCount = await dbHelpers.getAdminCount();
         if (adminCount <= 1) {
           return reply.code(400).send({ success: false, error: 'Cannot demote the last admin' });
         }
@@ -238,8 +234,8 @@ export async function userRoutes(app: FastifyInstance) {
     if (Object.keys(updates).length === 0) {
       return reply.code(400).send({ success: false, error: 'No fields to update' });
     }
-    dbHelpers.updateUser(id, updates);
-    dbHelpers.addLog('ADMIN', 'USER', `User ${existingUser.username} updated by admin`, JSON.stringify(updates));
+    await dbHelpers.updateUser(id, updates);
+    await dbHelpers.addLog('ADMIN', 'USER', `User ${existingUser.username} updated by admin`, JSON.stringify(updates));
     return { success: true, message: 'User updated successfully' };
   });
 
@@ -247,12 +243,11 @@ export async function userRoutes(app: FastifyInstance) {
     preHandler: manageUsers,
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-
     const { permissions: reqPermissions } = (request.body || {}) as { permissions?: Permission[] };
     if (!Array.isArray(reqPermissions)) {
       return reply.code(400).send({ success: false, error: 'Permissions must be an array' });
     }
-    const existingUser = dbHelpers.getUserById(id);
+    const existingUser = await dbHelpers.getUserById(id);
     if (!existingUser) {
       return reply.code(404).send({ success: false, error: 'User not found' });
     }
@@ -268,8 +263,8 @@ export async function userRoutes(app: FastifyInstance) {
       }
     }
     const validPerms = reqPermissions.filter((p: string) => ALL_PERMISSIONS.includes(p as Permission)) as Permission[];
-    dbHelpers.updateUser(id, { permissions: JSON.stringify(validPerms) });
-    dbHelpers.addLog('ADMIN', 'PERMISSIONS', `Permissions updated for user ${existingUser.username}`, JSON.stringify({ permissions: validPerms }));
+    await dbHelpers.updateUser(id, { permissions: JSON.stringify(validPerms) });
+    await dbHelpers.addLog('ADMIN', 'PERMISSIONS', `Permissions updated for user ${existingUser.username}`, JSON.stringify({ permissions: validPerms }));
     return { success: true, message: 'Permissions updated successfully', data: { permissions: validPerms } };
   });
 
@@ -277,7 +272,6 @@ export async function userRoutes(app: FastifyInstance) {
     preHandler: manageUsers,
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-
     const { password } = (request.body || {}) as { password?: string };
     if (!password) {
       return reply.code(400).send({ success: false, error: 'Password is required' });
@@ -286,7 +280,7 @@ export async function userRoutes(app: FastifyInstance) {
     if (!passwordValidation.valid) {
       return reply.code(400).send({ success: false, error: passwordValidation.message });
     }
-    const existingUser = dbHelpers.getUserById(id);
+    const existingUser = await dbHelpers.getUserById(id);
     if (!existingUser) {
       return reply.code(404).send({ success: false, error: 'User not found' });
     }
@@ -298,9 +292,9 @@ export async function userRoutes(app: FastifyInstance) {
       return reply.code(403).send({ success: false, error: 'Only admins can modify admin accounts' });
     }
     const hash = await hashPassword(password);
-    dbHelpers.updateUserPassword(id, hash);
-    getDb().delete(sessionTable).where(eq(sessionTable.userId, id)).run();
-    dbHelpers.addLog('ADMIN', 'USER', `Password reset for user ${existingUser.username} by admin`);
+    await dbHelpers.updateUserPassword(id, hash);
+    await getDb().delete(sessionTable).where(eq(sessionTable.userId, id));
+    await dbHelpers.addLog('ADMIN', 'USER', `Password reset for user ${existingUser.username} by admin`);
     return { success: true, message: 'Password reset successfully' };
   });
 
@@ -308,8 +302,7 @@ export async function userRoutes(app: FastifyInstance) {
     preHandler: manageUsers,
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-
-    const existingUser = dbHelpers.getUserById(id);
+    const existingUser = await dbHelpers.getUserById(id);
     if (!existingUser) {
       return reply.code(404).send({ success: false, error: 'User not found' });
     }
@@ -321,10 +314,10 @@ export async function userRoutes(app: FastifyInstance) {
       return reply.code(403).send({ success: false, error: 'Only admins can modify admin accounts' });
     }
     const newSecret = crypto.randomBytes(24).toString('base64url');
-    getDb().update(userTable).set({ deviceSecret: newSecret, updatedAt: new Date() }).where(eq(userTable.id, id)).run();
+    await getDb().update(userTable).set({ deviceSecret: newSecret, updatedAt: new Date() }).where(eq(userTable.id, id));
     dbHelpers.invalidateDeviceSecretsCache();
-    getDb().delete(sessionTable).where(eq(sessionTable.userId, id)).run();
-    dbHelpers.addLog('ADMIN', 'DEVICE', `Device secret regenerated for user ${existingUser.username}`);
+    await getDb().delete(sessionTable).where(eq(sessionTable.userId, id));
+    await dbHelpers.addLog('ADMIN', 'DEVICE', `Device secret regenerated for user ${existingUser.username}`);
     return { success: true, data: { deviceSecret: newSecret } };
   });
 
@@ -332,8 +325,7 @@ export async function userRoutes(app: FastifyInstance) {
     preHandler: manageUsers,
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-
-    const existingUser = dbHelpers.getUserById(id);
+    const existingUser = await dbHelpers.getUserById(id);
     if (!existingUser) {
       return reply.code(404).send({ success: false, error: 'User not found' });
     }
@@ -348,10 +340,8 @@ export async function userRoutes(app: FastifyInstance) {
     preHandler: manageUsers,
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-
     const { value } = (request.body || {}) as { value?: unknown };
-
-    const existingUser = dbHelpers.getUserById(id);
+    const existingUser = await dbHelpers.getUserById(id);
     if (!existingUser) {
       return reply.code(404).send({ success: false, error: 'User not found' });
     }
@@ -375,10 +365,10 @@ export async function userRoutes(app: FastifyInstance) {
     if (/[\r\n=]/.test(secretValue)) {
       return reply.code(400).send({ success: false, error: 'Secret must not contain newlines or "=" characters' });
     }
-    getDb().update(userTable).set({ deviceSecret: secretValue, updatedAt: new Date() }).where(eq(userTable.id, id)).run();
+    await getDb().update(userTable).set({ deviceSecret: secretValue, updatedAt: new Date() }).where(eq(userTable.id, id));
     dbHelpers.invalidateDeviceSecretsCache();
-    getDb().delete(sessionTable).where(eq(sessionTable.userId, id)).run();
-    dbHelpers.addLog('ADMIN', 'SECURITY', `Admin manually set device secret for user ${existingUser.username}`);
+    await getDb().delete(sessionTable).where(eq(sessionTable.userId, id));
+    await dbHelpers.addLog('ADMIN', 'SECURITY', `Admin manually set device secret for user ${existingUser.username}`);
     return { success: true, data: { deviceSecret: secretValue } };
   });
 
@@ -386,12 +376,11 @@ export async function userRoutes(app: FastifyInstance) {
     preHandler: manageUsers,
   }, async (request, reply) => {
     const { id } = request.params as { id: string };
-
     const requestingUser = getRequestUser(request);
     if (id === requestingUser.userId) {
       return reply.code(400).send({ success: false, error: 'Cannot delete your own account' });
     }
-    const existingUser = dbHelpers.getUserById(id);
+    const existingUser = await dbHelpers.getUserById(id);
     if (!existingUser) {
       return reply.code(404).send({ success: false, error: 'User not found' });
     }
@@ -400,7 +389,7 @@ export async function userRoutes(app: FastifyInstance) {
       if (requestingUser2.role !== 'admin') {
         return reply.code(403).send({ success: false, error: 'Only admins can delete admin accounts' });
       }
-      const adminCount = dbHelpers.getAdminCount();
+      const adminCount = await dbHelpers.getAdminCount();
       if (adminCount <= 1) {
         return reply.code(400).send({ success: false, error: 'Cannot delete the last admin' });
       }
@@ -408,11 +397,11 @@ export async function userRoutes(app: FastifyInstance) {
     if (existingUser.isDefault === 1) {
       return reply.code(403).send({ success: false, error: 'Cannot delete the default admin account' });
     }
-    const affectedDeviceIds = dbHelpers.deleteUser(id);
+    const affectedDeviceIds = await dbHelpers.deleteUser(id);
     for (const devId of affectedDeviceIds) {
       socketService.invalidateDeviceOwner(devId);
     }
-    dbHelpers.addLog('ADMIN', 'USER', `User ${existingUser.username} deleted by admin`);
+    await dbHelpers.addLog('ADMIN', 'USER', `User ${existingUser.username} deleted by admin`);
     return { success: true, message: 'User deleted successfully' };
   });
 }
