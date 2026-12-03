@@ -12,13 +12,17 @@ export async function statsRoutes(app: FastifyInstance) {
     const d = getDb();
     const ownerFilter = user.role === 'admin' ? undefined : eq(clients.ownerId, user.userId);
     const isAdmin = user.role === 'admin';
-    const onlineClients = (d.select({ count: count() }).from(clients)
-      .where(ownerFilter ? and(eq(clients.online, true), ownerFilter) : eq(clients.online, true)).get())?.count ?? 0;
-    const offlineClients = (d.select({ count: count() }).from(clients)
-      .where(ownerFilter ? and(eq(clients.online, false), ownerFilter) : eq(clients.online, false)).get())?.count ?? 0;
-    const totalLogs = isAdmin ? ((d.select({ count: count() }).from(logs).get())?.count ?? 0) : undefined;
+    const onlineRows = await d.select({ count: count() }).from(clients)
+      .where(ownerFilter ? and(eq(clients.online, true), ownerFilter) : eq(clients.online, true));
+    const offlineRows = await d.select({ count: count() }).from(clients)
+      .where(ownerFilter ? and(eq(clients.online, false), ownerFilter) : eq(clients.online, false));
+    const onlineClients = onlineRows[0]?.count ?? 0;
+    const offlineClients = offlineRows[0]?.count ?? 0;
+    const totalLogsRows = isAdmin ? await d.select({ count: count() }).from(logs) : [];
+    const totalLogs = isAdmin ? (totalLogsRows[0]?.count ?? 0) : undefined;
     const todayStart = new Date().toISOString().split('T')[0] + 'T00:00:00.000Z';
-    const todayLogs = isAdmin ? ((d.select({ count: count() }).from(logs).where(gte(logs.createdAt, todayStart)).get())?.count ?? 0) : undefined;
+    const todayLogsRows = isAdmin ? await d.select({ count: count() }).from(logs).where(gte(logs.createdAt, todayStart)) : [];
+    const todayLogs = isAdmin ? (todayLogsRows[0]?.count ?? 0) : undefined;
     const memoryUsage = process.memoryUsage();
     return {
       success: true,
