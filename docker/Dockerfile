@@ -30,11 +30,11 @@ FROM node:22-slim
 
 ENV NODE_ENV=production
 
-# Set JAVA_HOME and update PATH so Node.js can find the Java JDK
+# Set JAVA_HOME dynamically based on target architecture
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 ENV PATH=$JAVA_HOME/bin:$PATH
 
-# Changed from JRE to JDK (Node tools building APKs require javac)
+# JDK is required for javac during APK builds
 RUN apt-get update && apt-get install -y --no-install-recommends \
         openjdk-17-jdk-headless \
         wget \
@@ -50,6 +50,7 @@ WORKDIR /app
 COPY --from=backend-build /app/backend/dist ./backend/dist
 COPY --from=backend-deps /app/backend/node_modules ./backend/node_modules
 COPY backend/package.json ./backend/
+COPY backend/drizzle.config.ts ./backend/drizzle.config.ts
 
 COPY --from=frontend-build /app/frontend/dist ./frontend/dist
 
