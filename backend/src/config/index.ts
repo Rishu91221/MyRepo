@@ -1,11 +1,10 @@
-import { eq } from 'drizzle-orm';
 import type { ServerConfig } from '../types/index.js';
 import { getDb } from '../db/index.js';
 import { settings } from '../db/schema.js';
 import { log } from '../utils/logger.js';
 
 export const defaultConfig: ServerConfig = {
-  port: 32766,
+  port: Number(process.env.PORT) || 32766,
   debug: false,
   socket: {
     pingInterval: 25000,
@@ -76,10 +75,10 @@ export function updateConfig(key: string, value: unknown): void {
   obj[keys[keys.length - 1]] = value;
 }
 
-export function loadPersistedSettings(): void {
+export async function loadPersistedSettings(): Promise<void> {
   try {
     const d = getDb();
-    const allSettings = d.select().from(settings).all();
+    const allSettings = await d.select().from(settings);
     const rootKeys = new Set(Object.keys(runtimeConfig));
     for (const setting of allSettings) {
       const topSegment = setting.key.split('.')[0];
@@ -90,6 +89,9 @@ export function loadPersistedSettings(): void {
         log.warn(`Skipping config key "${setting.key}": ${err instanceof Error ? err.message : String(err)}`);
       }
     }
-} catch {
-}
+    if (process.env.PORT) {
+      runtimeConfig.port = Number(process.env.PORT);
+    }
+  } catch {
+  }
 }
