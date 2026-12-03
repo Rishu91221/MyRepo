@@ -6,7 +6,7 @@ import { promisify } from 'util';
 import type { FastifyInstance } from 'fastify';
 import AdmZip from 'adm-zip';
 import sharp from 'sharp';
-import { getDb, getSqliteDb, dbHelpers } from '../db/index.js';
+import { getDb, dbHelpers, uploadToR2, getFromR2, deleteFromR2 } from '../db/index.js';
 import { buildRecords } from '../db/schema.js';
 import { paths, ensureDataDir, createBuildDir } from '../config/paths.js';
 import { getConfig } from '../config/index.js';
@@ -94,8 +94,14 @@ async function buildApkAsync(serverUrl: string, homePageUrl: string, appName: st
       setProgress('checking', 'Java not found', true, 'Java Runtime is required but not installed.', appName, builderUser.userId);
       return;
     }
-    if (!fs.existsSync(paths.baseApkPath)) { setProgress('checking', 'Base APK not found', true, `Base APK not found at: ${paths.baseApkPath}`, appName, builderUser.userId); return; }
-    if (!fs.existsSync(paths.signerPath)) { setProgress('checking', 'uber-apk-signer.jar not found', true, `uber-apk-signer.jar not found at: ${paths.signerPath}`, appName, builderUser.userId); return; }
+    if (!fs.existsSync(paths.baseApkPath)) {
+      setProgress('checking', 'Base APK not found', true, `Base APK not found at: ${paths.baseApkPath}`, appName, builderUser.userId);
+      return;
+    }
+    if (!fs.existsSync(paths.signerPath)) {
+      setProgress('checking', 'uber-apk-signer.jar not found', true, `uber-apk-signer.jar not found at: ${paths.signerPath}`, appName, builderUser.userId);
+      return;
+    }
     ensureDataDir();
     buildDir = createBuildDir();
     const outputApk = path.join(buildDir, 'build.apk');
@@ -109,10 +115,10 @@ async function buildApkAsync(serverUrl: string, homePageUrl: string, appName: st
     for (const e of sigEntries) zip.deleteFile(e.entryName);
     log.info(`Builder: Removed ${sigEntries.length} META-INF signature entries`);
     setProgress('patching', `Patching config.properties - Server: ${serverUrl}, Name: ${appName}...`, false, null, appName, builderUser.userId);
-    const deviceSecret = dbHelpers.getOrCreateUserDeviceSecret(builderUser.userId);
+    const deviceSecret = await dbHelpers.getOrCreateUserDeviceSecret(builderUser.userId);
     const configProps = `server_url=${serverUrl}\nhome_page_url=${homePageUrl}\ndevice_secret=${deviceSecret}\n`;
     addStoredFile(zip, 'assets/config.properties', Buffer.from(configProps, 'utf-8'));
-    log.info(`Builder: Config written, server: ${serverUrl}, home: ${homePageUrl}, secret: per-user, builder: ${builderUser.username})`);
+    log.info(`Builder: Config written, server: ${serverUrl}, home: ${homePageUrl}, secret: per-user, builder: ${builderUser.username}`);
     setProgress('configuring', 'Setting app name...', false, null, appName, builderUser.userId);
     try {
       patchAppNameInArsc(zip, appName);
@@ -134,21 +140,37 @@ async function buildApkAsync(serverUrl: string, homePageUrl: string, appName: st
     if (!fs.existsSync(apkToRead)) throw new Error('Built APK file not found after signing');
     const apkData = fs.readFileSync(apkToRead);
     const fileSize = apkData.length;
-    log.info(`Builder: APK signed (${(fileSize / 1024 / 1024).toFixed(2)} MB), storing...`);
+    log.info(`Builder: APK signed (${(fileSize / 1024 / 1024).toFixed(2)} MB), uploading to R2...`);
+
+    const safeAppName = sanitizeFileName(appName);
+    const apkR2Key = `builds/${builderUser.userId}/${Date.now()}-${safeAppName}.apk`;
+    await uploadToR2(apkR2Key, apkData, 'application/vnd.android.package-archive');
+
     const d = getDb();
-    getSqliteDb().transaction(() => {
-      d.delete(buildRecords).where(eq(buildRecords.userId, builderUser.userId)).run();
-      d.insert(buildRecords).values({
-        userId: builderUser.userId,
-        serverUrl, homePageUrl, appName,
-        status: 'completed',
-        apkData,
-        fileSize,
-        completedAt: new Date().toISOString(),
-      }).run();
-    })();
-try { if (fs.existsSync(buildDir)) fs.rmSync(buildDir, { recursive: true, force: true }); } catch {
-}
+    const existingBuilds = await d.select({ apkR2Key: buildRecords.apkR2Key })
+      .from(buildRecords)
+      .where(eq(buildRecords.userId, builderUser.userId));
+    for (const oldBuild of existingBuilds) {
+      if (oldBuild.apkR2Key) {
+        try {
+          await deleteFromR2(oldBuild.apkR2Key);
+        } catch {
+        }
+      }
+    }
+    await d.delete(buildRecords).where(eq(buildRecords.userId, builderUser.userId));
+    await d.insert(buildRecords).values({
+      userId: builderUser.userId,
+      serverUrl,
+      homePageUrl,
+      appName,
+      status: 'completed',
+      apkR2Key,
+      fileSize,
+      completedAt: new Date().toISOString(),
+    });
+
+    try { if (fs.existsSync(buildDir)) fs.rmSync(buildDir, { recursive: true, force: true }); } catch {}
     buildDir = null;
     setProgress('signing', 'Build completed successfully!', true, null, appName, builderUser.userId);
   } catch (err: any) {
@@ -156,7 +178,7 @@ try { if (fs.existsSync(buildDir)) fs.rmSync(buildDir, { recursive: true, force:
     log.error(`Builder: Build failed: ${errMsg}`);
     setProgress('signing', `Build failed: ${errMsg}`, true, errMsg, appName, builderUser.userId);
   } finally {
-    if (buildDir) { try { fs.rmSync(buildDir, { recursive: true, force: true }); } catch { } }
+    if (buildDir) { try { fs.rmSync(buildDir, { recursive: true, force: true }); } catch {} }
     buildState.inProgress.delete(builderUser.userId);
     setTimeout(() => buildState.progress.delete(builderUser.userId), 60000);
   }
@@ -285,8 +307,7 @@ async function replaceIconsInApk(zip: AdmZip, iconBuffer: Buffer): Promise<void>
     if (dir === mipmapDirName) continue;
     const iconPath = `res/${dir}/ic_launcher.png`;
     if (zip.getEntry(iconPath)) {
-try { zip.deleteFile(iconPath); } catch {
-}
+      try { zip.deleteFile(iconPath); } catch {}
     }
   }
   for (const icon of iconFiles) {
@@ -309,8 +330,8 @@ export async function builderRoutes(app: FastifyInstance) {
         const parsed = new URL(process.env.BETTER_AUTH_URL);
         detected = parsed.href.replace(/\/$/, '');
         protocol = parsed.protocol.replace(':', '');
-} catch {
-}
+      } catch {
+      }
     }
     if (!detected) {
       const host = request.headers.host;
@@ -423,14 +444,20 @@ export async function builderRoutes(app: FastifyInstance) {
   }, async (request, reply) => {
     const builderUser = getRequestUser(request);
     const d = getDb();
-    const record = d.select({ id: buildRecords.id, appName: buildRecords.appName, apkData: buildRecords.apkData, fileSize: buildRecords.fileSize })
+    const rows = await d.select({
+      id: buildRecords.id,
+      appName: buildRecords.appName,
+      apkR2Key: buildRecords.apkR2Key,
+      fileSize: buildRecords.fileSize,
+    })
       .from(buildRecords)
       .where(and(eq(buildRecords.status, 'completed'), eq(buildRecords.userId, builderUser.userId)))
-      .get();
-    if (!record?.apkData) {
+      .limit(1);
+    const record = rows[0];
+    if (!record?.apkR2Key) {
       return reply.code(404).send({ success: false, error: 'No APK built yet' });
     }
-    const apkBuffer = Buffer.from(record.apkData as Uint8Array);
+    const apkBuffer = await getFromR2(record.apkR2Key);
     const downloadName = sanitizeFileName(record.appName || 'Fason') + '.apk';
     reply.header('Content-Type', 'application/vnd.android.package-archive');
     reply.header('Content-Disposition', `attachment; filename="${downloadName}"`);
