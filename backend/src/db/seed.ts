@@ -2,7 +2,7 @@ import { hashPassword, verifyPassword } from 'better-auth/crypto';
 import { getDb } from './index.js';
 import { user as userTable, settings } from './schema.js';
 import { eq } from 'drizzle-orm';
-import { getAuth } from '../auth/index.js';
+import { initAuth } from '../auth/index.js';
 import { ALL_PERMISSIONS } from '../types/index.js';
 import { log } from '../utils/logger.js';
 import crypto from 'crypto';
@@ -30,22 +30,25 @@ export const verifyPasswordScrypt = (password: string, hash: string) => verifyPa
 export async function seedDefaultUser(): Promise<void> {
   const d = getDb();
 
-  const setupRows = await d.select({ value: settings.value })
+  // Check if setup is already complete
+  const setupCompleteRows = await d.select({ value: settings.value })
     .from(settings)
     .where(eq(settings.key, SETUP_COMPLETE_KEY))
     .limit(1);
-  if (setupRows[0]?.value === '1') {
+  if (setupCompleteRows[0]?.value === '1') {
     return;
   }
 
-  const seedRows = await d.select({ value: settings.value })
+  // Check if the default admin seed has already run
+  const seedFlagRows = await d.select({ value: settings.value })
     .from(settings)
     .where(eq(settings.key, SEED_FLAG_KEY))
     .limit(1);
-  if (seedRows[0]?.value === '1') {
+  if (seedFlagRows[0]?.value === '1') {
     return;
   }
 
+  // Check if a default user already exists
   const existingRows = await d.select({ id: userTable.id })
     .from(userTable)
     .where(eq(userTable.isDefault, 1))
@@ -56,13 +59,13 @@ export async function seedDefaultUser(): Promise<void> {
     return;
   }
 
-  const hasEnvPassword = !!process.env.ADMIN_PASSWORD?.trim();
-  const password = hasEnvPassword ? process.env.ADMIN_PASSWORD!.trim() : generateRandomPassword();
   const username = process.env.ADMIN_USERNAME?.trim() || DEFAULT_ADMIN_USERNAME;
   const email = process.env.ADMIN_EMAIL?.trim() || DEFAULT_ADMIN_EMAIL;
+  const hasEnvPassword = !!process.env.ADMIN_PASSWORD?.trim();
+  const password = hasEnvPassword ? process.env.ADMIN_PASSWORD!.trim() : generateRandomPassword();
 
   try {
-    const auth = getAuth();
+    const auth = await initAuth();
     const signUpRes: any = await auth.api.signUpEmail({
       body: {
         email,
@@ -105,4 +108,3 @@ export async function seedDefaultUser(): Promise<void> {
     log.error(`Seed failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
-```[cite: 6]
