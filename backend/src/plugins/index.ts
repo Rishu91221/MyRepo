@@ -6,7 +6,7 @@ import rateLimit from '@fastify/rate-limit';
 import multipart from '@fastify/multipart';
 import { toNodeHandler } from 'better-auth/node';
 import { getConfig } from '../config/index.js';
-import { getAuth } from '../auth/index.js';
+import { initAuth } from '../auth/index.js';
 import { isSetupComplete } from '../routes/setup.js';
 
 async function plugins(app: FastifyInstance) {
@@ -42,11 +42,11 @@ async function plugins(app: FastifyInstance) {
   app.all('/api/auth/better/*', async (req, reply) => {
     const url = req.url.split('?')[0];
     const isSignUpEndpoint = url.includes('/sign-up/') || url.includes('/signup/');
-    if (isSignUpEndpoint && isSetupComplete()) {
+    if (isSignUpEndpoint && (await isSetupComplete())) {
       return reply.code(403).send({ success: false, error: 'Self-registration is disabled. Ask an admin to create your account.' });
     }
 
-    const auth = getAuth();
+    const auth = await initAuth();
     const handler = toNodeHandler(auth.handler);
     await handler(req.raw, reply.raw);
     reply.hijack();
