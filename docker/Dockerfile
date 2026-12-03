@@ -30,7 +30,7 @@ FROM node:22-slim
 
 ENV NODE_ENV=production
 
-# Set JAVA_HOME dynamically based on target architecture
+# Set JAVA_HOME and update PATH so Node.js can find the Java JDK
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 ENV PATH=$JAVA_HOME/bin:$PATH
 
@@ -51,6 +51,7 @@ COPY --from=backend-build /app/backend/dist ./backend/dist
 COPY --from=backend-deps /app/backend/node_modules ./backend/node_modules
 COPY backend/package.json ./backend/
 COPY backend/drizzle.config.ts ./backend/drizzle.config.ts
+COPY backend/src/db/schema.ts ./backend/src/db/schema.ts
 
 COPY --from=frontend-build /app/frontend/dist ./frontend/dist
 
