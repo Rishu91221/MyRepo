@@ -10,16 +10,19 @@ import { getConfig } from '../config/index.js';
 import { log } from '../utils/logger.js';
 import { DEFAULT_USER_PERMISSIONS } from '../types/index.js';
 
-function readOrCreateSecret(): string {
+async function readOrCreateSecret(): Promise<string> {
   const envSecret = process.env.BETTER_AUTH_SECRET;
   if (envSecret && envSecret.length >= 32) return envSecret;
   try {
     const d = getDb();
-    const row = d.select({ secret: jwtSecret.secret }).from(jwtSecret).where(eq(jwtSecret.id, 1)).get();
-    if (row?.secret && row.secret.length >= 32) return row.secret;
+    const rows = await d.select({ secret: jwtSecret.secret })
+      .from(jwtSecret)
+      .where(eq(jwtSecret.id, 1))
+      .limit(1);
+    if (rows[0]?.secret && rows[0].secret.length >= 32) return rows[0].secret;
     const newSecret = crypto.randomBytes(48).toString('base64url');
-    d.insert(jwtSecret).values({ id: 1, secret: newSecret })
-      .onConflictDoUpdate({ target: jwtSecret.id, set: { secret: newSecret } }).run();
+    await d.insert(jwtSecret).values({ id: 1, secret: newSecret })
+      .onConflictDoUpdate({ target: jwtSecret.id, set: { secret: newSecret } });
     return newSecret;
   } catch (e) {
     log.error(`Auth secret error: ${e}. Using ephemeral.`);
@@ -27,17 +30,18 @@ function readOrCreateSecret(): string {
   }
 }
 
-export function buildAuth(): any {
+export async function buildAuth(): Promise<any> {
   const config = getConfig();
   const db = getDb();
+  const secret = await readOrCreateSecret();
   return betterAuth({
     database: drizzleAdapter(db, {
-      provider: 'sqlite',
+      provider: 'pg',
       schema,
       usePlural: false,
       camelCase: false,
     }),
-    secret: readOrCreateSecret(),
+    secret,
     baseURL: process.env.BETTER_AUTH_URL || `http://localhost:${config.port}`,
     trustedOrigins: process.env.BETTER_AUTH_TRUSTED_ORIGINS
       ? process.env.BETTER_AUTH_TRUSTED_ORIGINS.split(',').map(s => s.trim()).filter(Boolean)
@@ -111,10 +115,22 @@ export function buildAuth(): any {
 }
 
 let authInstance: any = null;
+let authPromise: Promise<any> | null = null;
+
+export async function initAuth(): Promise<any> {
+  if (authInstance) return authInstance;
+  if (!authPromise) {
+    authPromise = buildAuth().then((instance) => {
+      authInstance = instance;
+      return instance;
+    });
+  }
+  return authPromise;
+}
 
 export function getAuth(): any {
   if (!authInstance) {
-    authInstance = buildAuth();
+    throw new Error('Auth not initialized. Call initAuth() first.');
   }
   return authInstance;
 }
