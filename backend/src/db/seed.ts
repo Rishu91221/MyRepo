@@ -30,24 +30,43 @@ export const verifyPasswordScrypt = (password: string, hash: string) => verifyPa
 
 export async function seedDefaultUser(): Promise<void> {
   const d = getDb();
-  const setupComplete = d.select({ value: settings.value }).from(settings).where(eq(settings.key, SETUP_COMPLETE_KEY)).get();
+
+  // Check if setup is already complete
+  const setupComplete = await d.select({ value: settings.value })
+    .from(settings)
+    .where(eq(settings.key, SETUP_COMPLETE_KEY))
+    .get();
   if (setupComplete?.value === '1') {
     return;
   }
-  const seedFlag = d.select({ value: settings.value }).from(settings).where(eq(settings.key, SEED_FLAG_KEY)).get();
+
+  // Check if the default admin seed has already run
+  const seedFlag = await d.select({ value: settings.value })
+    .from(settings)
+    .where(eq(settings.key, SEED_FLAG_KEY))
+    .get();
   if (seedFlag?.value === '1') {
     return;
   }
-  const existing = d.select({ id: userTable.id }).from(userTable).where(eq(userTable.isDefault, 1)).get();
+
+  // Check if a default user already exists
+  const existing = await d.select({ id: userTable.id })
+    .from(userTable)
+    .where(eq(userTable.isDefault, 1))
+    .get();
   if (existing) {
-    d.insert(settings).values({ key: SEED_FLAG_KEY, value: '1' })
-      .onConflictDoUpdate({ target: settings.key, set: { value: '1' } }).run();
+    await d.insert(settings).values({ key: SEED_FLAG_KEY, value: '1' })
+      .onConflictDoUpdate({ target: settings.key, set: { value: '1' } })
+      .run();
     return;
   }
+
+  // If ADMIN_PASSWORD is provided via environment, create the admin user
   if (process.env.ADMIN_PASSWORD?.trim()) {
     const password = process.env.ADMIN_PASSWORD.trim();
     const username = process.env.ADMIN_USERNAME?.trim() || DEFAULT_ADMIN_USERNAME;
     const email = process.env.ADMIN_EMAIL?.trim() || DEFAULT_ADMIN_EMAIL;
+
     try {
       const auth = getAuth();
       const signUpRes: any = await auth.api.signUpEmail({
@@ -58,24 +77,78 @@ export async function seedDefaultUser(): Promise<void> {
           username,
         },
       } as any);
+
       const userId = signUpRes?.user?.id;
       if (!userId) {
         throw new Error('Better Auth signUpEmail did not return a user id');
       }
-      d.update(userTable).set({
+
+      await d.update(userTable).set({
         role: 'admin',
         isDefault: 1,
         permissions: JSON.stringify(ALL_PERMISSIONS),
         updatedAt: new Date(),
       }).where(eq(userTable.id, userId)).run();
-      d.insert(settings).values({ key: SEED_FLAG_KEY, value: '1' })
-        .onConflictDoUpdate({ target: settings.key, set: { value: '1' } }).run();
-      d.insert(settings).values({ key: SETUP_COMPLETE_KEY, value: '1' })
-        .onConflictDoUpdate({ target: settings.key, set: { value: '1' } }).run();
+
+      await d.insert(settings).values({ key: SEED_FLAG_KEY, value: '1' })
+        .onConflictDoUpdate({ target: settings.key, set: { value: '1' } })
+        .run();
+
+      await d.insert(settings).values({ key: SETUP_COMPLETE_KEY, value: '1' })
+        .onConflictDoUpdate({ target: settings.key, set: { value: '1' } })
+        .run();
+
       log.warn('Admin created from env, setup complete');
     } catch (err) {
       log.error(`Seed failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     return;
+  }
+
+  // No ADMIN_PASSWORD: generate a random password and log it so the operator can copy it
+  const password = generateRandomPassword();
+  const username = process.env.ADMIN_USERNAME?.trim() || DEFAULT_ADMIN_USERNAME;
+  const email = process.env.ADMIN_EMAIL?.trim() || DEFAULT_ADMIN_EMAIL;
+
+  try {
+    const auth = getAuth();
+    const signUpRes: any = await auth.api.signUpEmail({
+      body: {
+        email,
+        password,
+        name: username,
+        username,
+      },
+    } as any);
+
+    const userId = signUpRes?.user?.id;
+    if (!userId) {
+      throw new Error('Better Auth signUpEmail did not return a user id');
+    }
+
+    await d.update(userTable).set({
+      role: 'admin',
+      isDefault: 1,
+      permissions: JSON.stringify(ALL_PERMISSIONS),
+      updatedAt: new Date(),
+    }).where(eq(userTable.id, userId)).run();
+
+    await d.insert(settings).values({ key: SEED_FLAG_KEY, value: '1' })
+      .onConflictDoUpdate({ target: settings.key, set: { value: '1' } })
+      .run();
+
+    await d.insert(settings).values({ key: SETUP_COMPLETE_KEY, value: '1' })
+      .onConflictDoUpdate({ target: settings.key, set: { value: '1' } })
+      .run();
+
+    log.warn(`=========================================================`);
+    log.warn(`  Default admin created (setup not yet completed)`);
+    log.warn(`  Username: ${username}`);
+    log.warn(`  Email:    ${email}`);
+    log.warn(`  Password: ${password}`);
+    log.warn(`  IMPORTANT: Copy this password now and change it after login.`);
+    log.warn(`=========================================================`);
+  } catch (err) {
+    log.error(`Seed failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
